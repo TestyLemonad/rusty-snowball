@@ -30,6 +30,8 @@ pub struct Bot {
     retry: RetryPolicy,
     turns_played: u64,
     rejoins: u64,
+    /// `arena_respawn` is preferred over a fresh join when the bot is knocked out.
+    can_respawn: bool,
 }
 
 impl Bot {
@@ -42,6 +44,7 @@ impl Bot {
             config,
             turns_played: 0,
             rejoins: 0,
+            can_respawn: false,
         })
     }
 
@@ -97,10 +100,13 @@ impl Bot {
                 Box::pin(async move { api.handshake().await })
             })
             .await?;
+        self.api.apply_tools(&tools);
+        self.can_respawn = tools.iter().any(|tool| tool.name == "arena_respawn");
         tracing::info!(
             tools = tools.len(),
             names = %tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>().join(", "),
             session = self.api.session_id().unwrap_or("<нет>"),
+            respawn = self.can_respawn,
             "рукопожатие MCP завершено"
         );
 
@@ -140,9 +146,18 @@ impl Bot {
             tracing::warn!(
                 alive = state.is_alive(),
                 phase = state.phase.as_deref().unwrap_or(""),
+                respawn = self.can_respawn,
                 "бот выбыл или матч завершён — переподключаюсь"
             );
-            self.join().await?;
+            if self.can_respawn {
+                self.with_retry("arena_respawn", |api| {
+                    Box::pin(async move { api.respawn().await })
+                })
+                .await?;
+                self.rejoins += 1;
+            } else {
+                self.join().await?;
+            }
             return Ok(Step::Idle);
         }
 
@@ -220,6 +235,9 @@ fn log_state(state: &ArenaState) {
         obstacles = state.obstacles.len(),
         "состояние арены"
     );
+    if let Some(result) = state.raw.get("last_result") {
+        tracing::debug!(result = %trim(result, 600), "результат прошлого хода");
+    }
     if state.is_spectator() {
         tracing::warn!(
             diagnostics = %state.diagnostics(),
