@@ -263,9 +263,36 @@ async fn handle(
             "result": {"tools": [
                 {"name": "arena_join", "description": "join", "inputSchema": {"type": "object"}},
                 {"name": "arena_state", "description": "state", "inputSchema": {"type": "object"}},
-                {"name": "arena_preview_formula", "description": "preview", "inputSchema": {"type": "object"}},
-                {"name": "arena_move_to", "description": "move", "inputSchema": {"type": "object"}},
-                {"name": "arena_submit_turn", "description": "submit", "inputSchema": {"type": "object"}},
+                {
+                    "name": "arena_preview_formula",
+                    "description": "preview",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"formula": {"type": "string"}},
+                        "required": ["formula"]
+                    }
+                },
+                {
+                    "name": "arena_move_to",
+                    "description": "move",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}
+                    }
+                },
+                {
+                    "name": "arena_submit_turn",
+                    "description": "submit",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "action": {"type": "string", "enum": ["shoot", "move"]},
+                            "formula": {"type": "string"},
+                            "x": {"type": "integer"},
+                            "y": {"type": "integer"}
+                        }
+                    }
+                },
                 {"name": "arena_leaderboard", "description": "board", "inputSchema": {"type": "object"}}
             ]}
         })),
@@ -286,6 +313,19 @@ async fn handle(
                 "arena_state" => sse_response(id, scenario, &recorder),
                 "arena_preview_formula" => preview_response(id, &arguments, &recorder),
                 "arena_submit_turn" => {
+                    let strict = recorder.lock().expect("lock").strict_expression;
+                    let is_shot =
+                        arguments.get("formula").is_some() || arguments.get("expression").is_some();
+                    if strict && is_shot && arguments.get("expression").is_none() {
+                        return Ok(json_response(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32602,
+                                "message": "unknown field, expected argument `expression`"
+                            }
+                        })));
+                    }
                     recorder.lock().expect("lock").submitted.push(params);
                     json_response(rpc_result(id, json!({"accepted": true})))
                 }
@@ -343,29 +383,36 @@ fn sse_response(id: Value, scenario: &'static str, recorder: &Shared) -> Respons
         }
     };
     let state = if alive && scenario == "aliased" {
+        // shape reported by the live server (snowgeekbattle.ru)
         json!({
-            "data": {
-                "state": {
-                    "turn_number": 7,
-                    "turn_phase": "battle",
-                    "timer": 9,
-                    "map": {"width": 40, "height": 40},
-                    "players": {
-                        "me": {
-                            "id": "me",
-                            "position": {"pos_x": 0, "pos_y": 0},
-                            "health": {"current": 100, "max": 100},
-                            "is_you": true
-                        },
-                        "foe": {
-                            "id": "foe",
-                            "name": "Frost",
-                            "position": {"pos_x": 10, "pos_y": 0},
-                            "health": {"current": 30, "max": 100}
-                        }
-                    }
+            "you": {
+                "actor": {
+                    "id": "ai:me",
+                    "name": "rusty-snowball",
+                    "kind": "player",
+                    "x": 589,
+                    "y": 550,
+                    "hp": 100,
+                    "max_hp": 100,
+                    "facing": "R",
+                    "alive": true
                 }
-            }
+            },
+            "visible_actors": [{
+                "id": "ai:foe",
+                "name": "Frost",
+                "kind": "player",
+                "x": 600,
+                "y": 550,
+                "hp": 25,
+                "max_hp": 100,
+                "alive": true
+            }],
+            "obstacles": [{"x": 590, "y": 540, "w": 2, "h": 2, "kind": "burning_barrel"}],
+            "pickups": [{"kind": "coffee", "x": 592, "y": 560}],
+            "turn": {"number": 12, "seconds_left": 7.5, "phase": "combat"},
+            "world": {"width": 1200, "height": 1200},
+            "last_result": {"actors": [{"x": 1, "y": 2, "hp": 3}]}
         })
     } else if alive && scenario == "blind" {
         json!({

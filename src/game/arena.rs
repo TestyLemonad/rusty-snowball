@@ -8,19 +8,18 @@
 //! like an argument/schema problem, so a network hiccup is not mistaken for a
 //! protocol mismatch.
 
+use std::collections::HashMap;
+
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 
 use crate::config::Config;
 use crate::game::geo::Point;
+use crate::game::schema::{self, ToolSchema};
 use crate::game::state::ArenaState;
 use crate::mcp::payload::{self, Payload};
 use crate::mcp::{McpClient, ToolInfo};
 
-/// Possible argument names for a formula.
-const FORMULA_KEYS: &[&str] = &["formula", "expression", "equation", "function"];
-/// Possible argument names for the action selector.
-const ACTION_KEYS: &[&str] = &["action", "type", "kind", "turn_action"];
 /// Possible argument names for the bot name in `arena_join`.
 const NAME_KEYS: &[&str] = &["name", "nickname", "player_name", "bot_name"];
 
@@ -49,10 +48,11 @@ impl PreviewOutcome {
 pub struct ArenaApi {
     client: McpClient,
     bot_name: String,
-    formula_key: usize,
-    action_key: usize,
     name_key: usize,
-    move_key: usize,
+    /// Argument variants the server already accepted, per tool.
+    preferred: HashMap<String, usize>,
+    /// Input schemas published by `tools/list`, per tool.
+    schemas: HashMap<String, ToolSchema>,
     aims: u64,
     hits: u64,
 }
@@ -63,10 +63,9 @@ impl ArenaApi {
         Ok(Self {
             client: McpClient::new(config)?,
             bot_name: config.bot_name.clone(),
-            formula_key: 0,
-            action_key: 0,
             name_key: 0,
-            move_key: 0,
+            preferred: HashMap::new(),
+            schemas: HashMap::new(),
             aims: 0,
             hits: 0,
         })
@@ -90,6 +89,27 @@ impl ArenaApi {
             tracing::warn!("сервер не объявил ни одного инструмента — продолжаю по именам");
         }
         Ok(tools)
+    }
+
+    /// Remembers the `inputSchema` of every tool so arguments can be built the
+    /// way the server declares them.
+    pub fn apply_tools(&mut self, tools: &[ToolInfo]) {
+        for tool in tools {
+            let schema = ToolSchema::from_tool(tool);
+            if !schema.is_empty() {
+                tracing::debug!(
+                    tool = %tool.name,
+                    schema = %trim(&tool.input_schema, 1200),
+                    "схема аргументов инструмента"
+                );
+            }
+            self.schemas.insert(tool.name.clone(), schema);
+        }
+    }
+
+    /// `true` when the server offers the given tool.
+    pub fn has_tool(&self, name: &str) -> bool {
+        self.schemas.contains_key(name)
     }
 
     /// Joins the arena.
@@ -140,13 +160,9 @@ impl ArenaApi {
     /// Simulates a shot with `arena_preview_formula`.
     pub async fn preview(&mut self, formula: &str) -> Result<PreviewOutcome> {
         self.aims += 1;
+        let variants = schema::formula_variants(self.schemas.get("arena_preview_formula"), formula);
         let value = self
-            .call_with_keys(
-                "arena_preview_formula",
-                FORMULA_KEYS,
-                |key| json!({ key: formula }),
-                Token::Formula,
-            )
+            .call_variants("arena_preview_formula", variants)
             .await?;
         let outcome = parse_preview(&value);
         if outcome.is_usable() {
@@ -164,65 +180,37 @@ impl ArenaApi {
 
     /// Submits a shot as the final action of the turn.
     pub async fn submit_shot(&mut self, formula: &str) -> Result<Value> {
-        let formula_key = FORMULA_KEYS[self.formula_key];
-        let value = self
-            .call_with_keys(
-                "arena_submit_turn",
-                ACTION_KEYS,
-                |key| {
-                    let mut arguments = json!({ key: "shoot" });
-                    arguments[formula_key] = json!(formula);
-                    arguments
-                },
-                Token::Action,
-            )
-            .await?;
+        let variants = schema::shoot_variants(self.schemas.get("arena_submit_turn"), formula);
+        let value = self.call_variants("arena_submit_turn", variants).await?;
         tracing::info!(formula, response = %trim(&value, 200), "выстрел отправлен");
         Ok(value)
     }
 
     /// Moves the character to `point` (`arena_move_to`).
     pub async fn move_to(&mut self, point: Point) -> Result<Value> {
-        let alternatives = [
-            json!({ "x": point.x, "y": point.y }),
-            json!({ "pos_x": point.x, "pos_y": point.y }),
-            json!({ "target": { "x": point.x, "y": point.y } }),
-        ];
-        let mut last_error = None;
-        for offset in 0..alternatives.len() {
-            let index = (self.move_key + offset) % alternatives.len();
-            match self
-                .client
-                .call_tool_payload("arena_move_to", alternatives[index].clone())
-                .await
-            {
-                Ok(value) => {
-                    self.move_key = index;
-                    tracing::info!(to = %point, response = %trim(&value, 200), "перемещение");
-                    return Ok(value);
-                }
-                Err(err) => {
-                    if !looks_like_argument_error(&err) {
-                        return Err(err);
-                    }
-                    last_error = Some(err);
-                }
-            }
-        }
-        Err(last_error.unwrap_or_else(|| anyhow!("arena_move_to: не удалось подобрать аргументы")))
+        let variants =
+            schema::move_to_variants(self.schemas.get("arena_move_to"), point.x, point.y);
+        let value = self.call_variants("arena_move_to", variants).await?;
+        tracing::info!(to = %point, response = %trim(&value, 200), "перемещение");
+        Ok(value)
     }
 
     /// Submits a move as the final action of the turn.
     pub async fn submit_move(&mut self, point: Point) -> Result<Value> {
-        let value = self
-            .call_with_keys(
-                "arena_submit_turn",
-                ACTION_KEYS,
-                |key| json!({ key: "move", "x": point.x, "y": point.y }),
-                Token::Action,
-            )
-            .await?;
+        let variants =
+            schema::submit_move_variants(self.schemas.get("arena_submit_turn"), point.x, point.y);
+        let value = self.call_variants("arena_submit_turn", variants).await?;
         tracing::info!(to = %point, response = %trim(&value, 200), "перемещение отправлено");
+        Ok(value)
+    }
+
+    /// Asks the server to respawn a knocked-out bot (`arena_respawn`).
+    pub async fn respawn(&mut self) -> Result<Value> {
+        let value = self
+            .client
+            .call_tool_payload("arena_respawn", json!({}))
+            .await?;
+        tracing::info!(response = %trim(&value, 200), "arena_respawn выполнен");
         Ok(value)
     }
 
@@ -233,62 +221,61 @@ impl ArenaApi {
             .await
     }
 
-    async fn call_with_keys<F>(
-        &mut self,
-        tool: &str,
-        keys: &'static [&'static str],
-        build: F,
-        token: Token,
-    ) -> Result<Value>
-    where
-        F: Fn(&'static str) -> Value,
-    {
-        let current = match token {
-            Token::Formula => self.formula_key,
-            Token::Action => self.action_key,
-        };
+    /// Calls `tool` with the first argument variant the server accepts.
+    ///
+    /// Variants are ordered "most likely first" (schema-derived ones before the
+    /// hard-coded fallbacks); the accepted index is remembered so later turns go
+    /// straight to it.
+    async fn call_variants(&mut self, tool: &str, variants: Vec<Value>) -> Result<Value> {
+        if variants.is_empty() {
+            return Err(anyhow!("{tool}: нет ни одного варианта аргументов"));
+        }
+        let remembered = self.preferred.get(tool).copied().unwrap_or(0);
+        let start = remembered.min(variants.len() - 1);
         let mut last_error = None;
-        for offset in 0..keys.len() {
-            let index = (current + offset) % keys.len();
-            let arguments = build(keys[index]);
+        for offset in 0..variants.len() {
+            let index = (start + offset) % variants.len();
+            let arguments = variants[index].clone();
             match self.client.call_tool_payload(tool, arguments.clone()).await {
                 Ok(value) => {
-                    if index != current {
+                    if index != remembered {
                         tracing::info!(
                             tool,
-                            argument = keys[index],
-                            "сервер принял другой вариант имени аргумента"
+                            arguments = %trim(&arguments, 200),
+                            "сервер принял этот вариант аргументов"
                         );
                     }
-                    match token {
-                        Token::Formula => self.formula_key = index,
-                        Token::Action => self.action_key = index,
-                    }
+                    self.preferred.insert(tool.to_string(), index);
                     return Ok(value);
                 }
                 Err(err) => {
                     if !looks_like_argument_error(&err) {
                         return Err(err).with_context(|| tool.to_string());
                     }
-                    tracing::debug!(
+                    tracing::warn!(
                         tool,
-                        argument = keys[index],
+                        arguments = %trim(&arguments, 200),
                         error = %format!("{err:#}"),
-                        "аргумент не принят, пробую следующий вариант"
+                        "аргументы не приняты, пробую следующий вариант"
                     );
                     last_error = Some(err);
                 }
             }
         }
-        Err(last_error.unwrap_or_else(|| anyhow!("{tool}: не удалось подобрать имена аргументов")))
+        Err(last_error.unwrap_or_else(|| anyhow!("{tool}: не удалось подобрать аргументы")))
     }
 }
 
-/// Which remembered argument name a call should use.
-#[derive(Clone, Copy)]
-enum Token {
-    Formula,
-    Action,
+/// Reads a flag that may also be encoded as a non-empty array or object
+/// (`"hit": {"id": "ai:…"}` or `"hits": ["ai:…"]`).
+fn truthy(root: &Value, keys: &[&str]) -> Option<bool> {
+    let value = payload::lookup(root, keys)?;
+    match value {
+        Value::Null => Some(false),
+        Value::Array(items) => Some(!items.is_empty()),
+        Value::Object(map) => Some(!map.is_empty()),
+        other => payload::boolean(other),
+    }
 }
 
 /// Normalises a preview payload.
@@ -296,34 +283,44 @@ pub fn parse_preview(value: &Value) -> PreviewOutcome {
     let payload = Payload::from_tool_result(value);
     let root = payload.value();
 
-    let hit = payload::bool_in(
-        root,
-        &[
-            "hit",
-            "hits",
-            "is_hit",
-            "hit_target",
-            "hits_target",
-            "target_hit",
-            "success",
-            "valid",
-            "intersects_target",
-            "would_hit",
-        ],
-    );
-    let blocked = payload::bool_in(
-        root,
-        &[
-            "blocked",
-            "collision",
-            "collides",
-            "obstacle_hit",
-            "hit_obstacle",
-            "wall_hit",
-            "intersects_obstacle",
-            "stopped",
-        ],
-    );
+    let hit_keys = [
+        "hit",
+        "hits",
+        "is_hit",
+        "hit_target",
+        "hits_target",
+        "target_hit",
+        "will_hit",
+        "would_hit",
+        "on_target",
+        "intersects_target",
+        "reachable",
+        "valid",
+    ];
+    let blocked_keys = [
+        "blocked",
+        "collision",
+        "collides",
+        "obstacle_hit",
+        "hit_obstacle",
+        "wall_hit",
+        "intersects_obstacle",
+        "stopped",
+    ];
+
+    let blocked = truthy(root, &blocked_keys).unwrap_or(false)
+        || truthy(root, &["obstacle", "obstacles_hit"]).unwrap_or(false);
+    let hit = match truthy(root, &hit_keys) {
+        Some(flag) => flag,
+        None => {
+            // Last resort: the server answered with free text only.
+            let text = root.to_string().to_ascii_lowercase();
+            let positive = ["on target", "hit target", "will hit", "попал", "hit: true"]
+                .iter()
+                .any(|word| text.contains(word));
+            positive && !text.contains("miss")
+        }
+    };
     let distance = payload::number_in(
         root,
         &[
@@ -346,13 +343,15 @@ pub fn parse_preview(value: &Value) -> PreviewOutcome {
         ],
     );
 
-    // Some servers only report whether an obstacle was in the way.
-    let blocked = blocked
-        .or_else(|| payload::bool_in(root, &["obstacle", "obstacles_hit"]))
-        .unwrap_or(false);
+    tracing::debug!(
+        hit,
+        blocked,
+        raw = %trim(root, 500),
+        "ответ arena_preview_formula"
+    );
 
     PreviewOutcome {
-        hit: hit.unwrap_or(false) && !blocked,
+        hit: hit && !blocked,
         blocked,
         distance,
         detail: detail.or_else(|| Some(trim(root, 200))),
@@ -363,7 +362,19 @@ pub fn parse_preview(value: &Value) -> PreviewOutcome {
 pub fn looks_like_argument_error(err: &anyhow::Error) -> bool {
     let text = format!("{err:#}").to_ascii_lowercase();
     [
-        "argument", "param", "schema", "field", "property", "unknown", "missing", "required",
+        "argument",
+        "param",
+        "schema",
+        "field",
+        "property",
+        "unknown",
+        "missing",
+        "required",
+        "expected",
+        "invalid",
+        "validation",
+        "additional propert",
+        "-32602",
     ]
     .iter()
     .any(|needle| text.contains(needle))
@@ -398,11 +409,14 @@ mod tests {
     #[test]
     fn parses_mcp_envelopes() {
         let raw = json!({
-            "content": [{"type": "text", "text": "{\"success\": true, \"status\": \"ok\"}"}]
+            "content": [{"type": "text", "text": "{\"hit\": true, \"status\": \"ok\"}"}]
         });
         let outcome = parse_preview(&raw);
         assert!(outcome.hit);
         assert_eq!(outcome.detail.as_deref(), Some("ok"));
+        // a bare "success" only means the preview was computed, not that it hits
+        let vague = json!({"content": [{"type": "text", "text": "{\"success\": true}"}]});
+        assert!(!parse_preview(&vague).hit);
     }
 
     #[test]

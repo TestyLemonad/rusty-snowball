@@ -65,6 +65,8 @@ const MAX_HP_KEYS: &[&str] = &[
 ];
 
 const ENEMY_KEYS: &[&str] = &[
+    "visible_actors",
+    "actors",
     "enemies",
     "bots",
     "opponents",
@@ -87,14 +89,95 @@ const SNOWMAN_KEYS: &[&str] = &[
     "creatures",
     "neutrals",
 ];
-const ENTITY_KEYS: &[&str] = &[
-    "entities",
-    "objects",
-    "actors",
-    "units",
-    "targets",
-    "characters",
-];
+const ENTITY_KEYS: &[&str] = &["entities", "objects", "units", "targets", "characters"];
+const PICKUP_KEYS: &[&str] = &["pickups", "items", "loot", "bonuses", "powerups", "drops"];
+/// Labels of obstacles that hurt when you stand next to them.
+const HAZARD_WORDS: &[&str] = &["barrel", "burn", "fire", "lava", "acid", "trap", "spike"];
+/// Labels of pickups that restore health.
+const HEAL_WORDS: &[&str] = &["coffee", "heal", "medkit", "health", "food", "potion"];
+
+/// Facing of an actor, used to convert world offsets into local axes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Facing {
+    /// `+x`
+    Right,
+    /// `-x`
+    Left,
+    /// `-y`
+    Up,
+    /// `+y`
+    Down,
+}
+
+impl Facing {
+    /// Parses `R`/`L`/`U`/`D`, `N`/`S`/`E`/`W` and the full words.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim().to_ascii_lowercase();
+        if text.is_empty() {
+            return None;
+        }
+        match text.as_str() {
+            "r" | "e" | "east" | "right" => Some(Facing::Right),
+            "l" | "w" | "west" | "left" => Some(Facing::Left),
+            "u" | "n" | "north" | "up" => Some(Facing::Up),
+            "d" | "s" | "south" | "down" => Some(Facing::Down),
+            _ => {
+                if text.starts_with("right") {
+                    Some(Facing::Right)
+                } else if text.starts_with("left") {
+                    Some(Facing::Left)
+                } else if text.starts_with("up") || text.starts_with("north") {
+                    Some(Facing::Up)
+                } else if text.starts_with("down") || text.starts_with("south") {
+                    Some(Facing::Down)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Unit vector of the facing.
+    pub fn vector(self) -> Point {
+        match self {
+            Facing::Right => Point::new(1.0, 0.0),
+            Facing::Left => Point::new(-1.0, 0.0),
+            Facing::Up => Point::new(0.0, -1.0),
+            Facing::Down => Point::new(0.0, 1.0),
+        }
+    }
+
+    /// World offset `(dx, dy)` expressed in local axes `(forward, lateral)`.
+    ///
+    /// `arena_preview_formula` works in exactly these axes: `x` is forward,
+    /// `y` is lateral.
+    pub fn to_local(self, dx: f64, dy: f64) -> (f64, f64) {
+        let vector = self.vector();
+        (dx * vector.x + dy * vector.y, vector.x * dy - vector.y * dx)
+    }
+}
+
+/// Something lying on the arena floor: a coffee cup, a burning barrel, …
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickupKind {
+    /// Restores health.
+    Coffee,
+    /// Damages whoever stands next to it.
+    BurningBarrel,
+    /// Anything else.
+    Other,
+}
+
+/// A pickup or a hazard on the floor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pickup {
+    /// Where it lies.
+    pub position: Point,
+    /// What it is.
+    pub kind: PickupKind,
+    /// Raw label from the server.
+    pub label: Option<String>,
+}
 const OBSTACLE_KEYS: &[&str] = &[
     "obstacles",
     "walls_barriers",
@@ -274,6 +357,10 @@ pub struct ArenaState {
     pub obstacles: Vec<Obstacle>,
     /// Arena size `(width, height)` when published.
     pub map_size: Option<Point>,
+    /// Direction the bot is facing (local axes for formulas).
+    pub facing: Option<Facing>,
+    /// Pickups and hazards on the floor.
+    pub pickups: Vec<Pickup>,
     /// Untouched payload, kept for debug logging.
     pub raw: Value,
 }
@@ -356,53 +443,19 @@ impl ArenaState {
             snowmen.retain(|entity| !same_actor(entity, me));
         }
 
+        let (turn, timer, phase) = parse_turn(root);
+
         Self {
-            turn: payload::number_in(
-                root,
-                &[
-                    "turn",
-                    "turn_number",
-                    "round",
-                    "round_number",
-                    "tick",
-                    "step",
-                    "move_number",
-                    "turn_index",
-                ],
-            )
-            .map(|value| value.max(0.0) as u64),
-            phase: payload::string_in(
-                root,
-                &[
-                    "phase",
-                    "turn_phase",
-                    "stage",
-                    "mode",
-                    "turn_state",
-                    "state",
-                    "status",
-                ],
-            ),
-            timer: payload::number_in(
-                root,
-                &[
-                    "timer",
-                    "time_left",
-                    "time_remaining",
-                    "remaining",
-                    "seconds_left",
-                    "timeout",
-                    "deadline",
-                    "time_to_act",
-                    "turn_time_left",
-                    "time_limit",
-                ],
-            ),
+            turn,
+            phase,
+            timer,
             me,
             enemies,
             snowmen,
             obstacles,
             map_size: parse_map_size(root),
+            facing: parse_facing(root),
+            pickups: parse_pickups(root),
             raw: root.clone(),
         }
     }
@@ -460,6 +513,46 @@ impl ArenaState {
             .iter()
             .chain(self.snowmen.iter())
             .filter(|entity| entity.alive)
+    }
+
+    /// Health of the bot in `0.0..=1.0`, when known.
+    pub fn hp_ratio(&self) -> Option<f64> {
+        self.me.as_ref().and_then(|me| me.hp_ratio())
+    }
+
+    /// Closest healing pickup the bot can walk to.
+    pub fn nearest_heal(&self) -> Option<&Pickup> {
+        let origin = self.me.as_ref()?.position;
+        self.pickups
+            .iter()
+            .filter(|pickup| pickup.kind == PickupKind::Coffee)
+            .min_by(|left, right| {
+                origin
+                    .distance(left.position)
+                    .partial_cmp(&origin.distance(right.position))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    }
+
+    /// Distance from `point` to the closest hazard (burning barrel, trap, …).
+    pub fn hazard_clearance(&self, point: Point) -> f64 {
+        let mut clearance = self
+            .pickups
+            .iter()
+            .filter(|pickup| pickup.kind == PickupKind::BurningBarrel)
+            .map(|pickup| point.distance(pickup.position))
+            .fold(f64::INFINITY, f64::min);
+        for obstacle in &self.obstacles {
+            if obstacle
+                .label
+                .as_deref()
+                .map(is_hazard_label)
+                .unwrap_or(false)
+            {
+                clearance = clearance.min(obstacle.clearance(point));
+            }
+        }
+        clearance
     }
 
     /// Distance from `point` to the closest known obstacle (infinite if none).
@@ -611,27 +704,38 @@ fn parse_me_flat(root: &Value) -> Option<Entity> {
     })
 }
 
+/// Some servers wrap an actor twice (`{"you": {"actor": {...}}}`).
+fn entity_node(value: &Value) -> &Value {
+    payload::lookup(value, &["actor", "entity", "unit", "character"]).unwrap_or(value)
+}
+
 fn parse_entity(value: &Value, default_kind: EntityKind) -> Option<Entity> {
     if value.is_null() || (value.is_array() && value.as_array().map(Vec::is_empty).unwrap_or(true))
     {
         return None;
     }
-    let position = payload::point_in(value, X_KEYS, Y_KEYS)?;
-    let kind = entity_kind(value).unwrap_or(default_kind);
-    let (hp, max_hp) = hit_points(value, HP_KEYS);
-    let max_hp = max_hp.or_else(|| payload::number_in(value, MAX_HP_KEYS));
+    let node = entity_node(value);
+    let position = payload::point_in(node, X_KEYS, Y_KEYS)
+        .or_else(|| payload::point_in(value, X_KEYS, Y_KEYS))?;
+    let text =
+        |keys: &[&str]| payload::string_in(node, keys).or_else(|| payload::string_in(value, keys));
+    let number =
+        |keys: &[&str]| payload::number_in(node, keys).or_else(|| payload::number_in(value, keys));
+    let (node_hp, node_max) = hit_points(node, HP_KEYS);
+    let (value_hp, value_max) = hit_points(value, HP_KEYS);
+    let hp = node_hp.or(value_hp);
+    let max_hp = node_max.or_else(|| number(MAX_HP_KEYS)).or(value_max);
 
     Some(Entity {
-        id: payload::string_in(
-            value,
-            &["id", "player_id", "bot_id", "entity_id", "uid", "key"],
-        ),
-        name: payload::string_in(value, &["name", "nick", "nickname", "title", "login"]),
-        kind,
+        id: text(&["id", "player_id", "bot_id", "entity_id", "uid", "key"]),
+        name: text(&["name", "nick", "nickname", "title", "login"]),
+        kind: text(&["type", "kind", "role", "category", "class", "entity_type"])
+            .and_then(|raw| entity_kind_from_str(&raw))
+            .unwrap_or(default_kind),
         position,
         hp,
         max_hp,
-        alive: alive_flag(value, hp),
+        alive: alive_flag(value, hp) && alive_flag(node, hp),
     })
 }
 
@@ -685,11 +789,7 @@ fn alive_flag(value: &Value, hp: Option<f64>) -> bool {
     hp.map(|hp| hp > 0.0).unwrap_or(true)
 }
 
-fn entity_kind(value: &Value) -> Option<EntityKind> {
-    let raw = payload::string_in(
-        value,
-        &["type", "kind", "role", "category", "class", "entity_type"],
-    )?;
+fn entity_kind_from_str(raw: &str) -> Option<EntityKind> {
     let raw = raw.to_ascii_lowercase();
     if raw.contains("boss") {
         Some(EntityKind::Boss)
@@ -710,9 +810,144 @@ fn entity_kind(value: &Value) -> Option<EntityKind> {
     }
 }
 
-fn parse_map_size(root: &Value) -> Option<Point> {
-    let node = payload::lookup(
+fn is_hazard_label(label: &str) -> bool {
+    let label = label.to_ascii_lowercase();
+    HAZARD_WORDS.iter().any(|word| label.contains(word))
+}
+
+fn is_heal_label(label: &str) -> bool {
+    let label = label.to_ascii_lowercase();
+    HEAL_WORDS.iter().any(|word| label.contains(word))
+}
+
+/// Turn number, remaining seconds and phase — either flat or inside a `turn`
+/// object (`{"number": 12, "seconds_left": 7.5, "phase": "combat"}`).
+fn parse_turn(root: &Value) -> (Option<u64>, Option<f64>, Option<String>) {
+    if let Some(node) = payload::lookup(root, &["turn", "current_turn", "turn_info", "round"]) {
+        if node.is_object() {
+            let number = payload::number_in(
+                node,
+                &[
+                    "number", "index", "n", "current", "value", "turn", "id", "count",
+                ],
+            )
+            .map(|value| value.max(0.0) as u64);
+            let timer = payload::number_in(
+                node,
+                &[
+                    "seconds_left",
+                    "time_left",
+                    "remaining",
+                    "left",
+                    "timer",
+                    "seconds",
+                    "timeout",
+                    "duration",
+                ],
+            );
+            let phase = payload::string_in(node, &["phase", "state", "stage", "status"]);
+            return (number, timer, phase);
+        }
+    }
+    let number = payload::number_in(
         root,
+        &[
+            "turn",
+            "turn_number",
+            "round",
+            "round_number",
+            "tick",
+            "step",
+            "move_number",
+            "turn_index",
+        ],
+    )
+    .map(|value| value.max(0.0) as u64);
+    let timer = payload::number_in(
+        root,
+        &[
+            "timer",
+            "time_left",
+            "time_remaining",
+            "remaining",
+            "seconds_left",
+            "timeout",
+            "deadline",
+            "time_to_act",
+            "turn_time_left",
+            "time_limit",
+        ],
+    );
+    let phase = payload::string_in(
+        root,
+        &[
+            "phase",
+            "turn_phase",
+            "stage",
+            "mode",
+            "turn_state",
+            "state",
+            "status",
+        ],
+    );
+    (number, timer, phase)
+}
+
+/// Direction the bot faces: top level, or inside the object describing us.
+fn parse_facing(root: &Value) -> Option<Facing> {
+    let keys = ["facing", "direction", "orientation", "dir", "look"];
+    if let Some(facing) = payload::string_in(root, &keys).and_then(|text| Facing::parse(&text)) {
+        return Some(facing);
+    }
+    for key in ME_KEYS {
+        if let Some(node) = payload::lookup(root, &[key]) {
+            for candidate in [node, entity_node(node)] {
+                if let Some(facing) =
+                    payload::string_in(candidate, &keys).and_then(|text| Facing::parse(&text))
+                {
+                    return Some(facing);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn classify_pickup(label: Option<&str>, value: &Value) -> PickupKind {
+    if let Some(label) = label {
+        if is_heal_label(label) {
+            return PickupKind::Coffee;
+        }
+        if is_hazard_label(label) {
+            return PickupKind::BurningBarrel;
+        }
+    }
+    if payload::bool_in(value, &["harmful", "damaging", "hazard", "hurts"]).unwrap_or(false) {
+        return PickupKind::BurningBarrel;
+    }
+    PickupKind::Other
+}
+
+fn parse_pickups(root: &Value) -> Vec<Pickup> {
+    payload::list_in(root, PICKUP_KEYS)
+        .into_iter()
+        .filter_map(|item| {
+            let position = payload::point_in(item, X_KEYS, Y_KEYS)?;
+            let label = payload::string_in(item, &["kind", "type", "name", "label", "item"]);
+            Some(Pickup {
+                position,
+                kind: classify_pickup(label.as_deref(), item),
+                label,
+            })
+        })
+        .collect()
+}
+
+/// Arena bounds: `map`/`size`/`bounds`, a `world` object, or top-level fields.
+fn parse_map_size(root: &Value) -> Option<Point> {
+    const WIDTH: &[&str] = &["width", "w", "x", "max_x", "size_x", "cols"];
+    const HEIGHT: &[&str] = &["height", "h", "y", "max_y", "size_y", "rows"];
+    let wrappers: [&[&str]; 2] = [
         &[
             "map_size",
             "size",
@@ -723,12 +958,21 @@ fn parse_map_size(root: &Value) -> Option<Point> {
             "field",
             "grid",
         ],
-    )?;
-    payload::point_in(
-        node,
-        &["width", "w", "x", "max_x", "size_x", "cols"],
-        &["height", "h", "y", "max_y", "size_y", "rows"],
-    )
+        &["world", "world_size", "area", "arena"],
+    ];
+    for keys in wrappers {
+        if let Some(node) = payload::lookup(root, keys) {
+            if let Some(point) = payload::point_in(node, WIDTH, HEIGHT) {
+                return Some(point);
+            }
+            if let Some(bounds) = payload::lookup(node, &["bounds", "size", "limits"]) {
+                if let Some(point) = payload::point_in(bounds, WIDTH, HEIGHT) {
+                    return Some(point);
+                }
+            }
+        }
+    }
+    payload::point_in(root, WIDTH, HEIGHT)
 }
 
 fn parse_obstacle(value: &Value) -> Option<Obstacle> {
@@ -1039,6 +1283,84 @@ mod tests {
         assert!(!ArenaState::parse(&json!({"phase": "preparation"})).is_waiting());
         assert!(ArenaState::parse(&json!({"phase": "waiting_for_opponent"})).is_waiting());
         assert!(!ArenaState::parse(&json!({"phase": "aim"})).is_waiting());
+    }
+
+    #[test]
+    fn parses_the_live_server_schema() {
+        // Shape reported by snowgeekbattle.ru: `you`, `visible_actors`, a `turn`
+        // object, a `world` object, pickups and a `last_result` block.
+        let raw = json!({
+            "you": {
+                "actor": {
+                    "id": "ai:1",
+                    "name": "rusty-snowball",
+                    "kind": "player",
+                    "x": 589,
+                    "y": 550,
+                    "hp": 100,
+                    "max_hp": 100,
+                    "facing": "R",
+                    "alive": true,
+                    "shield_turns": 0
+                }
+            },
+            "visible_actors": [{
+                "id": "ai:2",
+                "name": "Frost",
+                "kind": "player",
+                "x": 600,
+                "y": 550,
+                "hp": 25,
+                "max_hp": 100,
+                "alive": true
+            }],
+            "obstacles": [
+                {"x1": 0, "y1": 0, "x2": 0, "y2": 10},
+                {"x": 570, "y": 540, "w": 2, "h": 2, "kind": "burning_barrel"}
+            ],
+            "pickups": [
+                {"kind": "coffee", "x": 590, "y": 560},
+                {"kind": "burning_barrel", "x": 570, "y": 540}
+            ],
+            "turn": {"number": 12, "seconds_left": 7.5, "phase": "combat"},
+            "world": {"width": 1200, "height": 1200},
+            "last_result": {"actors": [{"x": 1, "y": 2, "hp": 3}]}
+        });
+        let state = ArenaState::parse(&raw);
+
+        assert_eq!(state.turn, Some(12));
+        assert_eq!(state.timer, Some(7.5));
+        assert_eq!(state.phase.as_deref(), Some("combat"));
+        assert!(!state.is_waiting());
+        let me = state.me.as_ref().expect("self");
+        assert_eq!(me.position, Point::new(589.0, 550.0));
+        assert_eq!(me.hp, Some(100.0));
+        assert_eq!(me.max_hp, Some(100.0));
+        assert_eq!(state.facing, Some(Facing::Right));
+
+        // the actors inside `last_result` must not become targets
+        assert_eq!(state.enemies.len(), 1, "{:?}", state.enemies);
+        assert_eq!(state.enemies[0].hp, Some(25.0));
+        assert_eq!(state.obstacles.len(), 2);
+        assert_eq!(state.map_size, Some(Point::new(1200.0, 1200.0)));
+        assert_eq!(state.pickups.len(), 2);
+        assert_eq!(
+            state.nearest_heal().map(|pickup| pickup.position),
+            Some(Point::new(590.0, 560.0))
+        );
+        assert!(state.hazard_clearance(Point::new(570.0, 540.0)) < 1.0);
+        assert!(state.hazard_clearance(Point::new(600.0, 600.0)) > 10.0);
+    }
+
+    #[test]
+    fn facing_maps_world_offsets_to_local_axes() {
+        assert_eq!(Facing::Right.to_local(10.0, 3.0), (10.0, 3.0));
+        assert_eq!(Facing::Down.to_local(4.0, 7.0), (7.0, -4.0));
+        assert_eq!(Facing::Left.to_local(2.0, 1.0), (-2.0, -1.0));
+        assert_eq!(Facing::Up.to_local(2.0, 1.0), (-1.0, 2.0));
+        assert_eq!(Facing::parse("R"), Some(Facing::Right));
+        assert_eq!(Facing::parse("north"), Some(Facing::Up));
+        assert_eq!(Facing::parse("??"), None);
     }
 
     #[test]

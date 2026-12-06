@@ -12,6 +12,8 @@
 //! 4. if every curve is blocked, compute a free spot with more clearance and
 //!    return a move instead.
 
+use std::collections::HashSet;
+
 use anyhow::Result;
 
 use crate::config::Config;
@@ -25,6 +27,9 @@ use crate::game::target;
 const BLIND_DIRECTIONS: usize = 16;
 /// Distance of the emergency sidestep.
 const SIDESTEP: f64 = 1.5;
+
+/// Minimum distance to a burning barrel a destination must have.
+pub const HAZARD_CLEARANCE: f64 = 3.0;
 
 /// Minimum distance to the closest obstacle a destination must have.
 pub const DEFAULT_MIN_CLEARANCE: f64 = 1.5;
@@ -66,6 +71,10 @@ pub struct StrategyConfig {
     pub try_local_frame: bool,
     /// Minimum clearance for a destination.
     pub min_clearance: f64,
+    /// Heal with a pickup when health drops below this ratio.
+    pub heal_below: f64,
+    /// Only walk to a pickup that is at most this far away.
+    pub heal_radius: f64,
 }
 
 impl StrategyConfig {
@@ -76,6 +85,8 @@ impl StrategyConfig {
             max_previews: config.max_previews,
             try_local_frame: true,
             min_clearance: DEFAULT_MIN_CLEARANCE,
+            heal_below: 0.4,
+            heal_radius: 25.0,
         }
     }
 }
@@ -118,6 +129,28 @@ impl Strategy {
             }
         };
 
+        // 0. A wounded bot that can reach a coffee cup heals first: the pickup
+        //    is worth more than a speculative throw at full range.
+        if let Some(ratio) = state.hp_ratio() {
+            if ratio < self.config.heal_below {
+                if let Some(pickup) = state.nearest_heal() {
+                    let distance = origin.distance(pickup.position);
+                    if distance <= self.config.heal_radius {
+                        tracing::info!(
+                            hp_ratio = (ratio * 100.0).round() / 100.0,
+                            pickup = %pickup.position,
+                            distance = (distance * 10.0).round() / 10.0,
+                            "мало здоровья — иду за аптечкой"
+                        );
+                        return Ok(Decision::Move {
+                            to: pickup.position,
+                            reason: format!("лечение: кофе в {distance:.1}"),
+                        });
+                    }
+                }
+            }
+        }
+
         let choice = target::select_target(state);
         let target_position = choice
             .as_ref()
@@ -143,15 +176,25 @@ impl Strategy {
         // 1. Aimed shots: world frame first, then the bot-local frame.
         if let Some(choice) = &choice {
             let label = choice.entity.label();
-            let mut frames = vec![(origin, target_position, "world")];
+            let mut frames: Vec<(Point, Point, &str)> = Vec::new();
+            // `arena_preview_formula` interprets the curve in local axes
+            // (x forward, y lateral), so this frame is tried first.
+            if let Some(facing) = state.facing {
+                let (forward, lateral) =
+                    facing.to_local(target_position.x - origin.x, target_position.y - origin.y);
+                frames.push((Point::ORIGIN, Point::new(forward, lateral), "facing"));
+            }
             if self.config.try_local_frame {
                 let (local_from, local_to) = math_solver::to_local(origin, target_position);
                 frames.push((local_from, local_to, "local"));
             }
+            frames.push((origin, target_position, "world"));
+
+            let mut tried: HashSet<String> = HashSet::new();
             for (from, to, frame) in frames {
                 let candidates = math_solver::candidates(from, to, &self.config.solver);
                 if let Some(decision) = self
-                    .validate(api, candidates, &label, frame, &mut previews)
+                    .validate(api, candidates, &label, frame, &mut previews, &mut tried)
                     .await?
                 {
                     return Ok(decision);
@@ -162,8 +205,9 @@ impl Strategy {
         // 2. Blind fan: covers the case where the target list could not be
         //    parsed, and any shot the server confirms is a free hit.
         let fan = blind_candidates(origin);
+        let mut tried: HashSet<String> = HashSet::new();
         if let Some(decision) = self
-            .validate(api, fan, "вслепую", "fan", &mut previews)
+            .validate(api, fan, "вслепую", "fan", &mut previews, &mut tried)
             .await?
         {
             return Ok(decision);
@@ -191,13 +235,17 @@ impl Strategy {
         target: &str,
         frame: &str,
         previews: &mut usize,
+        tried: &mut HashSet<String>,
     ) -> Result<Option<Decision>> {
         for candidate in candidates {
             if *previews >= self.config.max_previews {
                 break;
             }
-            *previews += 1;
             let expression = candidate.expression();
+            if !tried.insert(expression.clone()) {
+                continue;
+            }
+            *previews += 1;
             let outcome = api.preview(&expression).await?;
             tracing::debug!(
                 frame,
@@ -293,6 +341,9 @@ pub fn plan_move(state: &ArenaState, target: Point, min_clearance: f64) -> Optio
             if clearance.is_finite() && clearance < min_clearance {
                 continue;
             }
+            if state.hazard_clearance(candidate) < HAZARD_CLEARANCE {
+                continue;
+            }
             let clearance_score = if clearance.is_finite() {
                 clearance.min(12.0)
             } else {
@@ -325,6 +376,8 @@ mod tests {
             max_previews,
             try_local_frame: true,
             min_clearance: DEFAULT_MIN_CLEARANCE,
+            heal_below: 0.4,
+            heal_radius: 25.0,
         })
     }
 
