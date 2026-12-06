@@ -179,6 +179,31 @@ pub fn array_in<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Vec<Value>> {
     lookup(value, keys).and_then(Value::as_array)
 }
 
+/// Reads a collection from the first matching key.
+///
+/// Both encodings are common: a JSON array of entities and an *object map*
+/// (`{"bot-1": {...}, "bot-2": {...}}`). A single entity object is returned as
+/// a one-element list, so callers can treat every shape uniformly.
+pub fn list_in<'a>(value: &'a Value, keys: &[&str]) -> Vec<&'a Value> {
+    let Some(node) = lookup(value, keys) else {
+        return Vec::new();
+    };
+    match node {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(map) => {
+            let mut out: Vec<&Value> = Vec::with_capacity(map.len() + 1);
+            // the node itself (a lone entity) plus every nested object/array
+            out.push(node);
+            out.extend(
+                map.values()
+                    .filter(|item| item.is_object() || item.is_array()),
+            );
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Reads a point from an object (`x`/`y`, `pos_x`/`pos_y`, …) or from `[x, y]`.
 pub fn point_in(value: &Value, x_keys: &[&str], y_keys: &[&str]) -> Option<Point> {
     if let Some(array) = value.as_array() {

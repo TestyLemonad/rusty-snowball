@@ -38,6 +38,7 @@ struct Recorder {
     /// Number of `arena_state` answers that report a dead bot.
     dead_states: usize,
     joins: usize,
+    moves: usize,
 }
 
 type Shared = Arc<Mutex<Recorder>>;
@@ -131,6 +132,44 @@ async fn rejoins_the_arena_after_being_eliminated() {
         submits.first() > joins.last(),
         "the submitted turn must come after the re-join: {:?}",
         state.tools
+    );
+}
+
+#[tokio::test]
+async fn plays_a_turn_from_an_unfamiliar_state_schema() {
+    // Regression: the bot used to print a state it could not parse and then
+    // stand still. Any shape of `arena_state` must end in a real action.
+    let recorder: Shared = Arc::new(Mutex::new(Recorder::default()));
+    let address = spawn_server(Arc::clone(&recorder), "aliased").await;
+
+    let bot = Bot::new(config_for(address)).expect("bot");
+    bot.run().await.expect("bot finishes its turn budget");
+
+    let state = recorder.lock().expect("lock");
+    assert_eq!(
+        state.submitted.len(),
+        1,
+        "the bot idled instead of shooting: {:?}",
+        state.methods
+    );
+    assert!(!state.previews.is_empty(), "no preview was requested");
+}
+
+#[tokio::test]
+async fn never_idles_when_the_state_is_empty() {
+    // No own position and no targets at all: the bot still has to do
+    // something instead of soaking damage.
+    let recorder: Shared = Arc::new(Mutex::new(Recorder::default()));
+    let address = spawn_server(Arc::clone(&recorder), "blind").await;
+
+    let bot = Bot::new(config_for(address)).expect("bot");
+    bot.run().await.expect("bot finishes its turn budget");
+
+    let state = recorder.lock().expect("lock");
+    assert!(
+        !state.submitted.is_empty() || state.moves > 0,
+        "the bot stood still on an empty state: {:?}",
+        state.methods
     );
 }
 
@@ -250,7 +289,10 @@ async fn handle(
                     recorder.lock().expect("lock").submitted.push(params);
                     json_response(rpc_result(id, json!({"accepted": true})))
                 }
-                "arena_move_to" => json_response(rpc_result(id, json!({"moved": true}))),
+                "arena_move_to" => {
+                    recorder.lock().expect("lock").moves += 1;
+                    json_response(rpc_result(id, json!({"moved": true})))
+                }
                 other => json_response(json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -300,7 +342,39 @@ fn sse_response(id: Value, scenario: &'static str, recorder: &Shared) -> Respons
             true
         }
     };
-    let state = if alive {
+    let state = if alive && scenario == "aliased" {
+        json!({
+            "data": {
+                "state": {
+                    "turn_number": 7,
+                    "turn_phase": "battle",
+                    "timer": 9,
+                    "map": {"width": 40, "height": 40},
+                    "players": {
+                        "me": {
+                            "id": "me",
+                            "position": {"pos_x": 0, "pos_y": 0},
+                            "health": {"current": 100, "max": 100},
+                            "is_you": true
+                        },
+                        "foe": {
+                            "id": "foe",
+                            "name": "Frost",
+                            "position": {"pos_x": 10, "pos_y": 0},
+                            "health": {"current": 30, "max": 100}
+                        }
+                    }
+                }
+            }
+        })
+    } else if alive && scenario == "blind" {
+        json!({
+            "turn": 3,
+            "phase": "battle",
+            "timer": 4,
+            "map": {"width": 40, "height": 40}
+        })
+    } else if alive {
         json!({
             "turn": 1,
             "phase": "aim",

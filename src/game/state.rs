@@ -1,10 +1,15 @@
 //! Parsing of the `arena_state` payload into typed structures.
 //!
-//! The shape of the payload is not fully specified by the server, so every
+//! The shape of the payload is not pinned down by the specification, so every
 //! field is looked up through a list of aliases (`x` / `pos_x` / `position.x`,
-//! `hp` / `health`, `enemies` / `bots`, …). Unknown fields degrade to `None`
-//! instead of failing: the bot must keep playing even if the server adds or
-//! renames something.
+//! `hp` / `health` / `hp.current`, `enemies` / `bots`, …) and every list may be
+//! encoded either as a JSON array or as an object map. Unknown fields degrade to
+//! `None` instead of failing: the bot must keep playing even if the server adds
+//! or renames something.
+//!
+//! When the payload cannot be understood the state is still returned, together
+//! with [`ArenaState::diagnostics`], which the bot prints so the schema can be
+//! adapted quickly.
 
 use serde_json::Value;
 
@@ -16,23 +21,38 @@ pub const X_KEYS: &[&str] = &[
     "x",
     "pos_x",
     "px",
+    "x_pos",
     "x_coord",
     "coord_x",
     "position_x",
+    "location_x",
     "col",
+    "column",
 ];
 /// Candidate keys for the vertical coordinate.
 pub const Y_KEYS: &[&str] = &[
     "y",
     "pos_y",
     "py",
+    "y_pos",
     "y_coord",
     "coord_y",
     "position_y",
+    "location_y",
     "row",
 ];
 /// Candidate keys for hit points.
-const HP_KEYS: &[&str] = &["hp", "health", "hit_points", "hitpoints", "hits"];
+const HP_KEYS: &[&str] = &[
+    "hp",
+    "hps",
+    "health",
+    "hit_points",
+    "hitpoints",
+    "hits",
+    "current_hp",
+    "hp_current",
+    "health_points",
+];
 /// Candidate keys for maximum hit points.
 const MAX_HP_KEYS: &[&str] = &[
     "max_hp",
@@ -40,6 +60,8 @@ const MAX_HP_KEYS: &[&str] = &[
     "hp_max",
     "health_max",
     "max_hit_points",
+    "total_hp",
+    "hp_total",
 ];
 
 const ENEMY_KEYS: &[&str] = &[
@@ -50,36 +72,102 @@ const ENEMY_KEYS: &[&str] = &[
     "other_bots",
     "players",
     "fighters",
+    "rivals",
+    "attackers",
+    "hostiles",
+    "hostile_units",
 ];
 const SNOWMAN_KEYS: &[&str] = &[
     "snowmen",
     "snowman",
+    "snowman_mobs",
     "mobs",
     "npcs",
     "monsters",
     "creatures",
     "neutrals",
 ];
-const ENTITY_KEYS: &[&str] = &["entities", "objects", "actors", "units"];
+const ENTITY_KEYS: &[&str] = &[
+    "entities",
+    "objects",
+    "actors",
+    "units",
+    "targets",
+    "characters",
+];
 const OBSTACLE_KEYS: &[&str] = &[
     "obstacles",
+    "walls_barriers",
     "walls",
     "barriers",
     "blocks",
     "terrain",
     "rocks",
     "covers",
+    "cover",
 ];
 const ME_KEYS: &[&str] = &[
     "you",
     "me",
+    "myself",
     "self",
     "my_player",
+    "my_bot",
     "player",
     "character",
     "hero",
     "avatar",
+    "player_state",
 ];
+/// Keys of a flag that marks the bot itself inside a shared list.
+const SELF_FLAG_KEYS: &[&str] = &[
+    "is_you",
+    "is_me",
+    "is_self",
+    "is_main",
+    "is_current",
+    "you",
+    "me",
+    "self",
+    "mine",
+    "controlled_by_you",
+];
+/// Keys that reference the bot id at the top level.
+const MY_ID_KEYS: &[&str] = &[
+    "you",
+    "me",
+    "self",
+    "your_player",
+    "your_bot",
+    "your_id",
+    "you_id",
+    "my_id",
+    "self_id",
+    "player_id",
+    "my_player_id",
+    "current_player_id",
+];
+/// Flat layout: `{"my_x": 1, "my_y": 2, "my_hp": 100}`.
+const MY_X_KEYS: &[&str] = &["my_x", "your_x", "you_x", "self_x", "player_x", "hero_x"];
+const MY_Y_KEYS: &[&str] = &["my_y", "your_y", "you_y", "self_y", "player_y", "hero_y"];
+const MY_HP_KEYS: &[&str] = &[
+    "my_hp",
+    "your_hp",
+    "you_hp",
+    "self_hp",
+    "player_hp",
+    "hero_hp",
+];
+const DEAD_KEYS: &[&str] = &[
+    "dead",
+    "is_dead",
+    "eliminated",
+    "destroyed",
+    "killed",
+    "removed",
+    "out",
+];
+const ALIVE_KEYS: &[&str] = &["alive", "is_alive", "active", "in_game", "in_play"];
 
 /// What kind of actor an entity is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +196,18 @@ impl EntityKind {
             EntityKind::Mob => 45.0,
             EntityKind::Player => 0.0,
             EntityKind::Unknown => 25.0,
+        }
+    }
+
+    /// Short label for logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EntityKind::Player => "player",
+            EntityKind::EnemyBot => "bot",
+            EntityKind::Boss => "boss",
+            EntityKind::Snowman => "snowman",
+            EntityKind::Mob => "mob",
+            EntityKind::Unknown => "entity",
         }
     }
 }
@@ -147,14 +247,7 @@ impl Entity {
             .name
             .clone()
             .or_else(|| self.id.clone())
-            .unwrap_or_else(|| match self.kind {
-                EntityKind::EnemyBot => "bot".to_string(),
-                EntityKind::Snowman => "snowman".to_string(),
-                EntityKind::Boss => "boss".to_string(),
-                EntityKind::Mob => "mob".to_string(),
-                EntityKind::Player => "player".to_string(),
-                EntityKind::Unknown => "entity".to_string(),
-            });
+            .unwrap_or_else(|| self.kind.as_str().to_string());
         match self.hp {
             Some(hp) => format!("{name}[{hp:.0}hp]"),
             None => name,
@@ -194,25 +287,70 @@ impl ArenaState {
 
     /// Parses an already unwrapped state object.
     pub fn parse(root: &Value) -> Self {
-        let obstacles = payload::array_in(root, OBSTACLE_KEYS)
-            .map(|items| items.iter().filter_map(parse_obstacle).collect())
-            .unwrap_or_default();
+        let obstacles = payload::list_in(root, OBSTACLE_KEYS)
+            .iter()
+            .filter_map(|item| parse_obstacle(item))
+            .collect();
 
-        let mut enemies = collect_entities(root, ENEMY_KEYS, EntityKind::EnemyBot);
-        let mut snowmen = collect_entities(root, SNOWMAN_KEYS, EntityKind::Snowman);
+        let mut enemies: Vec<Entity> = Vec::new();
+        let mut snowmen: Vec<Entity> = Vec::new();
+        let mut me = parse_me_explicit(root);
+
+        // Explicit lists first, remembering the "this is me" markers some
+        // servers put on the entry inside a shared `players` array.
+        for item in payload::list_in(root, ENEMY_KEYS) {
+            if let Some(entity) = parse_entity(item, EntityKind::EnemyBot) {
+                if self_marked(item) {
+                    me.get_or_insert_with(|| into_player(entity.clone()));
+                    continue;
+                }
+                if !entity.alive {
+                    continue;
+                }
+                // a shared `players` array may still tag mobs by type
+                if matches!(entity.kind, EntityKind::Snowman | EntityKind::Mob) {
+                    snowmen.push(entity);
+                } else {
+                    enemies.push(entity);
+                }
+            }
+        }
+        for item in payload::list_in(root, SNOWMAN_KEYS) {
+            if let Some(entity) = parse_entity(item, EntityKind::Snowman) {
+                if self_marked(item) {
+                    me.get_or_insert_with(|| into_player(entity.clone()));
+                    continue;
+                }
+                if entity.alive {
+                    snowmen.push(entity);
+                }
+            }
+        }
 
         // A single `entities` array may hold everything, tagged by type.
         if enemies.is_empty() && snowmen.is_empty() {
-            for entity in collect_entities(root, ENTITY_KEYS, EntityKind::Unknown) {
+            for item in payload::list_in(root, ENTITY_KEYS) {
+                let Some(entity) = parse_entity(item, EntityKind::Unknown) else {
+                    continue;
+                };
+                if self_marked(item) || entity.kind == EntityKind::Player {
+                    me.get_or_insert_with(|| into_player(entity.clone()));
+                    continue;
+                }
+                if !entity.alive {
+                    continue;
+                }
                 match entity.kind {
                     EntityKind::Snowman | EntityKind::Mob => snowmen.push(entity),
-                    EntityKind::Player => {}
                     _ => enemies.push(entity),
                 }
             }
         }
 
-        let me = parse_me(root);
+        // Fallbacks for the bot itself: by id reference, then flat keys.
+        if me.is_none() {
+            me = parse_me_by_reference(root, &enemies, &snowmen).or_else(|| parse_me_flat(root));
+        }
         if let Some(me) = &me {
             enemies.retain(|entity| !same_actor(entity, me));
             snowmen.retain(|entity| !same_actor(entity, me));
@@ -221,10 +359,30 @@ impl ArenaState {
         Self {
             turn: payload::number_in(
                 root,
-                &["turn", "turn_number", "round", "tick", "move_number"],
+                &[
+                    "turn",
+                    "turn_number",
+                    "round",
+                    "round_number",
+                    "tick",
+                    "step",
+                    "move_number",
+                    "turn_index",
+                ],
             )
             .map(|value| value.max(0.0) as u64),
-            phase: payload::string_in(root, &["phase", "turn_phase", "stage", "state", "status"]),
+            phase: payload::string_in(
+                root,
+                &[
+                    "phase",
+                    "turn_phase",
+                    "stage",
+                    "mode",
+                    "turn_state",
+                    "state",
+                    "status",
+                ],
+            ),
             timer: payload::number_in(
                 root,
                 &[
@@ -235,16 +393,16 @@ impl ArenaState {
                     "seconds_left",
                     "timeout",
                     "deadline",
+                    "time_to_act",
+                    "turn_time_left",
+                    "time_limit",
                 ],
             ),
             me,
             enemies,
             snowmen,
             obstacles,
-            map_size: payload::lookup(root, &["map_size", "size", "bounds", "dimensions", "map"])
-                .and_then(|value| {
-                    payload::point_in(value, &["width", "w", "x"], &["height", "h", "y"])
-                }),
+            map_size: parse_map_size(root),
             raw: root.clone(),
         }
     }
@@ -255,17 +413,43 @@ impl ArenaState {
     }
 
     /// `true` when the arena is between turns (lobby, waiting for opponents).
+    ///
+    /// Only explicit "we are not playing yet" phases count: being too eager
+    /// here is what makes a bot stand still while it is being shot at.
     pub fn is_waiting(&self) -> bool {
         let phase = self.phase.as_deref().unwrap_or("").to_ascii_lowercase();
-        ["wait", "lobby", "queue", "matchmaking", "prep"]
-            .iter()
-            .any(|needle| phase.contains(needle))
+        if phase.is_empty() {
+            return false;
+        }
+        [
+            "waiting",
+            "lobby",
+            "queue",
+            "matchmaking",
+            "awaiting",
+            "idle",
+            "joining",
+        ]
+        .iter()
+        .any(|needle| phase.contains(needle))
     }
 
     /// `true` when the match is over and a new `arena_join` is required.
     pub fn is_finished(&self) -> bool {
         let phase = self.phase.as_deref().unwrap_or("").to_ascii_lowercase();
-        ["finish", "ended", "over", "closed", "result", "complete"]
+        if phase.is_empty() {
+            return false;
+        }
+        phase == "over"
+            || [
+                "finished",
+                "ended",
+                "game_over",
+                "gameover",
+                "match_end",
+                "results",
+                "closed",
+            ]
             .iter()
             .any(|needle| phase.contains(needle))
     }
@@ -303,6 +487,51 @@ impl ArenaState {
             .filter(|diagonal| *diagonal > 0.0)
             .unwrap_or(100.0)
     }
+
+    /// `true` when the payload is a lobby snapshot without our own player.
+    pub fn is_spectator(&self) -> bool {
+        self.me.is_none()
+    }
+
+    /// Short human readable summary of what was parsed — printed when the bot
+    /// cannot act, so the schema can be adapted in minutes instead of hours.
+    pub fn diagnostics(&self) -> String {
+        let keys = match self.raw.as_object() {
+            Some(map) => map.keys().take(24).cloned().collect::<Vec<_>>().join(","),
+            None => format!("<{}>", json_kind(&self.raw)),
+        };
+        format!(
+            "me={} enemies={} snowmen={} obstacles={} phase={} turn={} top_keys=[{keys}]",
+            if self.me.is_some() {
+                "есть"
+            } else {
+                "НЕТ"
+            },
+            self.enemies.len(),
+            self.snowmen.len(),
+            self.obstacles.len(),
+            self.phase.as_deref().unwrap_or("-"),
+            self.turn
+                .map(|turn| turn.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+        )
+    }
+}
+
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn into_player(mut entity: Entity) -> Entity {
+    entity.kind = EntityKind::Player;
+    entity
 }
 
 fn same_actor(a: &Entity, b: &Entity) -> bool {
@@ -315,88 +544,152 @@ fn same_actor(a: &Entity, b: &Entity) -> bool {
     }
 }
 
-fn collect_entities(root: &Value, keys: &[&str], default_kind: EntityKind) -> Vec<Entity> {
-    let Some(items) = payload::array_in(root, keys) else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter_map(|item| parse_entity(item, default_kind))
-        .filter(|entity| entity.alive)
-        .collect()
+/// `true` when the server flagged this entry as "the bot itself".
+fn self_marked(value: &Value) -> bool {
+    if payload::bool_in(value, SELF_FLAG_KEYS).unwrap_or(false) {
+        return true;
+    }
+    payload::string_in(value, &["owner", "controller", "controlled_by"])
+        .map(|owner| {
+            let owner = owner.to_ascii_lowercase();
+            owner == "you" || owner == "me" || owner == "self"
+        })
+        .unwrap_or(false)
 }
 
-fn parse_me(root: &Value) -> Option<Entity> {
+/// Entities explicitly published as the bot (`player`, `me`, `you`, …).
+fn parse_me_explicit(root: &Value) -> Option<Entity> {
     for key in ME_KEYS {
-        let Some(value) = payload::lookup(root, &[key]) else {
+        for item in payload::list_in(root, &[key]) {
+            if let Some(entity) = parse_entity(item, EntityKind::Player) {
+                return Some(into_player(entity));
+            }
+        }
+    }
+    None
+}
+
+/// Resolves `{"your_id": 42}` against the entity lists.
+fn parse_me_by_reference(root: &Value, enemies: &[Entity], snowmen: &[Entity]) -> Option<Entity> {
+    for key in MY_ID_KEYS {
+        let Some(reference) = payload::lookup(root, &[key]).and_then(payload::as_string) else {
             continue;
         };
-        if let Some(entity) = parse_entity(value, EntityKind::Player) {
-            return Some(Entity {
-                kind: EntityKind::Player,
-                ..entity
-            });
+        let matches = |entity: &Entity| {
+            entity.id.as_deref() == Some(reference.as_str())
+                || entity.name.as_deref() == Some(reference.as_str())
+        };
+        if let Some(found) = enemies.iter().chain(snowmen.iter()).find(|e| matches(e)) {
+            return Some(into_player(found.clone()));
         }
-        // `"you": "player-42"` — resolve the reference against the entity lists.
-        if let Some(id) = value.as_str() {
-            if let Some(entity) = find_by_id(root, id) {
-                return Some(entity);
+        for keys in [ENEMY_KEYS, SNOWMAN_KEYS, ENTITY_KEYS] {
+            for item in payload::list_in(root, keys) {
+                if let Some(entity) = parse_entity(item, EntityKind::Unknown) {
+                    if matches(&entity) {
+                        return Some(into_player(entity));
+                    }
+                }
             }
         }
     }
     None
 }
 
-fn find_by_id(root: &Value, id: &str) -> Option<Entity> {
-    for keys in [ENEMY_KEYS, SNOWMAN_KEYS, ENTITY_KEYS] {
-        for entity in collect_entities(root, keys, EntityKind::Unknown) {
-            if entity.id.as_deref() == Some(id) || entity.name.as_deref() == Some(id) {
-                return Some(Entity {
-                    kind: EntityKind::Player,
-                    ..entity
-                });
-            }
-        }
-    }
-    None
+/// Flat layout, e.g. `{"my_x": 1, "my_y": 2, "my_hp": 100}`.
+fn parse_me_flat(root: &Value) -> Option<Entity> {
+    let x = payload::number_in(root, MY_X_KEYS)?;
+    let y = payload::number_in(root, MY_Y_KEYS)?;
+    let (hp, max_hp) = hit_points(root, MY_HP_KEYS);
+    Some(Entity {
+        id: payload::string_in(root, &["your_id", "my_id", "player_id", "self_id"]),
+        name: payload::string_in(root, &["your_name", "my_name", "bot_name", "nickname"]),
+        kind: EntityKind::Player,
+        position: Point::new(x, y),
+        hp,
+        max_hp,
+        alive: alive_flag(root, hp),
+    })
 }
 
 fn parse_entity(value: &Value, default_kind: EntityKind) -> Option<Entity> {
-    if value.is_null() || value.is_array() && value.as_array().map(Vec::is_empty).unwrap_or(true) {
+    if value.is_null() || (value.is_array() && value.as_array().map(Vec::is_empty).unwrap_or(true))
+    {
         return None;
     }
     let position = payload::point_in(value, X_KEYS, Y_KEYS)?;
     let kind = entity_kind(value).unwrap_or(default_kind);
-    let hp = payload::number_in(value, HP_KEYS);
-    let dead_flag = payload::bool_in(
-        value,
-        &[
-            "dead",
-            "is_dead",
-            "eliminated",
-            "destroyed",
-            "killed",
-            "removed",
-        ],
-    )
-    .unwrap_or(false);
-    let alive_flag =
-        payload::bool_in(value, &["alive", "is_alive", "active", "in_game"]).unwrap_or(true);
-    let alive = alive_flag && !dead_flag && hp.map(|hp| hp > 0.0).unwrap_or(true);
+    let (hp, max_hp) = hit_points(value, HP_KEYS);
+    let max_hp = max_hp.or_else(|| payload::number_in(value, MAX_HP_KEYS));
 
     Some(Entity {
-        id: payload::string_in(value, &["id", "player_id", "bot_id", "entity_id", "uid"]),
+        id: payload::string_in(
+            value,
+            &["id", "player_id", "bot_id", "entity_id", "uid", "key"],
+        ),
         name: payload::string_in(value, &["name", "nick", "nickname", "title", "login"]),
         kind,
         position,
         hp,
-        max_hp: payload::number_in(value, MAX_HP_KEYS),
-        alive,
+        max_hp,
+        alive: alive_flag(value, hp),
     })
 }
 
+/// Hit points may be a number (`"hp": 80`) or an object (`"hp": {"current": 80,
+/// "max": 100}`); both spellings (and numeric strings) are accepted.
+fn hit_points(value: &Value, keys: &[&str]) -> (Option<f64>, Option<f64>) {
+    let Some(node) = payload::lookup(value, keys) else {
+        return (None, None);
+    };
+    match node {
+        Value::Object(_) => {
+            let current = payload::number_in(
+                node,
+                &[
+                    "current",
+                    "value",
+                    "now",
+                    "amount",
+                    "hp",
+                    "points",
+                    "remaining",
+                ],
+            );
+            let max =
+                payload::number_in(node, &["max", "maximum", "total", "max_hp", "cap", "limit"]);
+            (current, max)
+        }
+        _ => (payload::number(node), None),
+    }
+}
+
+fn alive_flag(value: &Value, hp: Option<f64>) -> bool {
+    if payload::bool_in(value, DEAD_KEYS).unwrap_or(false) {
+        return false;
+    }
+    if payload::bool_in(value, ALIVE_KEYS)
+        .map(|alive| !alive)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    if let Some(status) = payload::string_in(value, &["status", "condition", "life_state"]) {
+        let status = status.to_ascii_lowercase();
+        if ["dead", "eliminat", "destroy", "killed", "defeated"]
+            .iter()
+            .any(|needle| status.contains(needle))
+        {
+            return false;
+        }
+    }
+    hp.map(|hp| hp > 0.0).unwrap_or(true)
+}
+
 fn entity_kind(value: &Value) -> Option<EntityKind> {
-    let raw = payload::string_in(value, &["type", "kind", "role", "category", "class"])?;
+    let raw = payload::string_in(
+        value,
+        &["type", "kind", "role", "category", "class", "entity_type"],
+    )?;
     let raw = raw.to_ascii_lowercase();
     if raw.contains("boss") {
         Some(EntityKind::Boss)
@@ -406,11 +699,36 @@ fn entity_kind(value: &Value) -> Option<EntityKind> {
         Some(EntityKind::EnemyBot)
     } else if raw.contains("mob") || raw.contains("monster") || raw.contains("npc") {
         Some(EntityKind::Mob)
-    } else if raw.contains("player") || raw.contains("human") || raw.contains("self") {
+    } else if raw.contains("player")
+        || raw.contains("human")
+        || raw.contains("self")
+        || raw.contains("hero")
+    {
         Some(EntityKind::Player)
     } else {
         Some(EntityKind::Unknown)
     }
+}
+
+fn parse_map_size(root: &Value) -> Option<Point> {
+    let node = payload::lookup(
+        root,
+        &[
+            "map_size",
+            "size",
+            "bounds",
+            "dimensions",
+            "map",
+            "arena_size",
+            "field",
+            "grid",
+        ],
+    )?;
+    payload::point_in(
+        node,
+        &["width", "w", "x", "max_x", "size_x", "cols"],
+        &["height", "h", "y", "max_y", "size_y", "rows"],
+    )
 }
 
 fn parse_obstacle(value: &Value) -> Option<Obstacle> {
@@ -525,7 +843,6 @@ mod tests {
                 }
             }
         });
-        // the payload helpers unwrap `data`/`state`, the parser sees the inner object
         let inner = raw["data"]["state"].clone();
         let state = ArenaState::parse(&inner);
         assert_eq!(state.turn, Some(7));
@@ -533,7 +850,6 @@ mod tests {
         assert_eq!(state.timer, Some(3.0));
         assert_eq!(state.me.as_ref().map(|me| me.hp), Some(Some(40.0)));
         assert_eq!(state.enemies.len(), 1);
-        // a snowman with 0 hp is dead and filtered out
         assert!(state.snowmen.is_empty());
         assert_eq!(state.obstacles.len(), 1);
         assert_eq!(state.obstacles[0].segments.len(), 4);
@@ -593,10 +909,93 @@ mod tests {
             ]
         });
         let state = ArenaState::parse(&raw);
-        let me = state.me.expect("self");
+        let me = state.me.as_ref().expect("self");
         assert_eq!(me.position, Point::new(5.0, 5.0));
         assert_eq!(state.enemies.len(), 1);
         assert_eq!(state.enemies[0].id.as_deref(), Some("e1"));
+    }
+
+    #[test]
+    fn resolves_the_bot_by_an_id_key() {
+        let raw = json!({
+            "your_id": 42,
+            "players": [
+                {"id": 42, "x": 5, "y": 5, "hp": 100},
+                {"id": 7, "x": 9, "y": 9, "hp": 100}
+            ]
+        });
+        let state = ArenaState::parse(&raw);
+        assert_eq!(
+            state.me.as_ref().map(|me| me.position),
+            Some(Point::new(5.0, 5.0))
+        );
+        assert_eq!(state.enemies.len(), 1);
+    }
+
+    #[test]
+    fn finds_the_bot_inside_a_shared_list_by_flag() {
+        let raw = json!({
+            "turn": 2,
+            "players": {
+                "a": {"id": "a", "x": 1, "y": 1, "hp": 100, "is_you": true},
+                "b": {"id": "b", "x": 4, "y": 1, "hp": 80}
+            }
+        });
+        let state = ArenaState::parse(&raw);
+        assert_eq!(
+            state.me.as_ref().map(|me| me.position),
+            Some(Point::new(1.0, 1.0))
+        );
+        assert_eq!(state.enemies.len(), 1);
+        assert_eq!(state.targets().count(), 1);
+    }
+
+    #[test]
+    fn reads_flat_my_coordinates() {
+        let raw = json!({
+            "turn": 5,
+            "phase": "battle",
+            "my_x": 3,
+            "my_y": 4,
+            "my_hp": "70",
+            "enemies": {"bot-1": {"x": 10, "y": 4, "hp": 100}}
+        });
+        let state = ArenaState::parse(&raw);
+        let me = state.me.as_ref().expect("flat player");
+        assert_eq!(me.position, Point::new(3.0, 4.0));
+        assert_eq!(me.hp, Some(70.0));
+        assert_eq!(state.enemies.len(), 1, "{:?}", state);
+        assert!(!state.is_waiting());
+        assert!(!state.is_finished());
+    }
+
+    #[test]
+    fn reads_object_entity_maps_and_nested_hp() {
+        let raw = json!({
+            "player": {"x": 0, "y": 0, "hp": {"current": 80, "max": 120}},
+            "enemies": {
+                "first": {"id": "first", "x": 4, "y": 0, "hp": {"current": 20, "max": 100}},
+                "second": {"id": "second", "x": 8, "y": 0, "hp": 100}
+            }
+        });
+        let state = ArenaState::parse(&raw);
+        let me = state.me.as_ref().expect("player");
+        assert_eq!(me.hp, Some(80.0));
+        assert_eq!(me.max_hp, Some(120.0));
+        assert_eq!(state.enemies.len(), 2);
+        assert_eq!(state.enemies[0].hp, Some(20.0));
+        assert_eq!(state.enemies[0].max_hp, Some(100.0));
+    }
+
+    #[test]
+    fn status_strings_mark_dead_entities() {
+        let raw = json!({
+            "player": {"x": 0, "y": 0, "status": "eliminated"},
+            "enemies": [{"x": 1, "y": 1, "status": "defeated"}]
+        });
+        let state = ArenaState::parse(&raw);
+        assert!(!state.is_alive());
+        assert!(state.enemies.is_empty());
     }
 
     #[test]
@@ -631,9 +1030,28 @@ mod tests {
     }
 
     #[test]
-    fn detects_finished_matches() {
-        let state = ArenaState::parse(&json!({"phase": "match_finished"}));
-        assert!(state.is_finished());
-        assert!(!state.is_waiting());
+    fn detects_finished_matches_only_for_explicit_phases() {
+        assert!(ArenaState::parse(&json!({"phase": "match_finished"})).is_finished());
+        assert!(ArenaState::parse(&json!({"phase": "over"})).is_finished());
+        // "completed the turn" is not the end of the match
+        assert!(!ArenaState::parse(&json!({"phase": "turn_completed"})).is_finished());
+        // and preparing is not waiting: the bot should still act
+        assert!(!ArenaState::parse(&json!({"phase": "preparation"})).is_waiting());
+        assert!(ArenaState::parse(&json!({"phase": "waiting_for_opponent"})).is_waiting());
+        assert!(!ArenaState::parse(&json!({"phase": "aim"})).is_waiting());
+    }
+
+    #[test]
+    fn diagnostics_are_informative() {
+        let empty = ArenaState::parse(&json!({"foo": 1, "bar": []}));
+        assert!(empty.is_spectator());
+        let text = empty.diagnostics();
+        assert!(text.contains("me=НЕТ"), "{text}");
+        assert!(text.contains("top_keys=["), "{text}");
+        assert!(text.contains("foo") && text.contains("bar"), "{text}");
+
+        let full =
+            ArenaState::parse(&json!({"player": {"x": 0, "y": 0}, "enemies": [{"x": 1, "y": 1}]}));
+        assert!(full.diagnostics().contains("me=есть"));
     }
 }

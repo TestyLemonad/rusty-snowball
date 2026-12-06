@@ -21,6 +21,11 @@ use crate::game::math_solver::{self, SolverConfig};
 use crate::game::state::ArenaState;
 use crate::game::target;
 
+/// Number of directions in the blind fan.
+const BLIND_DIRECTIONS: usize = 16;
+/// Distance of the emergency sidestep.
+const SIDESTEP: f64 = 1.5;
+
 /// Minimum distance to the closest obstacle a destination must have.
 pub const DEFAULT_MIN_CLEARANCE: f64 = 1.5;
 
@@ -96,84 +101,174 @@ impl Strategy {
 
     /// Decides what to do this turn.
     ///
-    /// Returns `Ok(None)` when there is nothing to do (no target, no own
-    /// position), so the caller can simply sleep until the next poll.
-    pub async fn decide(&self, api: &mut ArenaApi, state: &ArenaState) -> Result<Option<Decision>> {
-        let Some(me) = state.me.as_ref() else {
-            tracing::debug!("в состоянии нет собственной позиции — пропускаю ход");
-            return Ok(None);
-        };
-        let Some(choice) = target::select_target(state) else {
-            tracing::debug!("нет доступных целей — пропускаю ход");
-            return Ok(None);
+    /// The planner never returns "do nothing": an idle bot is a free target.
+    /// When the payload is too sparse to aim (no own position, no parsed
+    /// targets) it still fires a fan of straight shots and lets
+    /// `arena_preview_formula` decide, and when even that fails it sidesteps.
+    pub async fn decide(&self, api: &mut ArenaApi, state: &ArenaState) -> Result<Decision> {
+        let origin = match state.me.as_ref() {
+            Some(me) => me.position,
+            None => {
+                tracing::warn!(
+                    diagnostics = %state.diagnostics(),
+                    payload = %crate::mcp::jsonrpc::truncate(&state.raw.to_string(), 600),
+                    "в состоянии нет собственной позиции — стреляю от начала координат"
+                );
+                Point::ORIGIN
+            }
         };
 
-        let origin = me.position;
-        let target_position = choice.entity.position;
-        let target_label = choice.entity.label();
-        tracing::info!(
-            target = %target_label,
-            kind = ?choice.entity.kind,
-            score = (choice.score * 100.0).round() / 100.0,
-            distance = (origin.distance(target_position) * 100.0).round() / 100.0,
-            hp = ?choice.entity.hp,
-            "выбрана цель"
-        );
+        let choice = target::select_target(state);
+        let target_position = choice
+            .as_ref()
+            .map(|choice| choice.entity.position)
+            .unwrap_or(origin);
+        let mut previews = 0usize;
 
-        let mut frames: Vec<(Point, Point, &str)> = vec![(origin, target_position, "world")];
-        if self.config.try_local_frame {
-            let (local_from, local_to) = math_solver::to_local(origin, target_position);
-            frames.push((local_from, local_to, "local"));
+        match &choice {
+            Some(choice) => tracing::info!(
+                target = %choice.entity.label(),
+                kind = ?choice.entity.kind,
+                score = (choice.score * 100.0).round() / 100.0,
+                distance = (origin.distance(choice.entity.position) * 100.0).round() / 100.0,
+                hp = ?choice.entity.hp,
+                "выбрана цель"
+            ),
+            None => tracing::warn!(
+                diagnostics = %state.diagnostics(),
+                "подходящих целей не найдено — простреливаю арену вслепую"
+            ),
         }
 
-        let mut previews = 0usize;
-        for (from, to, frame) in frames {
-            let candidates = math_solver::candidates(from, to, &self.config.solver);
-            for candidate in candidates {
-                if previews >= self.config.max_previews {
-                    break;
-                }
-                previews += 1;
-                let expression = candidate.expression();
-                let outcome = api.preview(&expression).await?;
-                tracing::debug!(
-                    frame,
-                    kind = candidate.kind().as_str(),
-                    apex = candidate.apex,
-                    formula = %expression,
-                    hit = outcome.hit,
-                    blocked = outcome.blocked,
-                    "проверка формулы"
-                );
-                if outcome.is_usable() {
-                    tracing::info!(
-                        formula = %expression,
-                        frame,
-                        previews,
-                        target = %target_label,
-                        "формула подтверждена, стреляю"
-                    );
-                    return Ok(Some(Decision::Shoot {
-                        formula: expression,
-                        target: target_label,
-                        previews,
-                    }));
+        // 1. Aimed shots: world frame first, then the bot-local frame.
+        if let Some(choice) = &choice {
+            let label = choice.entity.label();
+            let mut frames = vec![(origin, target_position, "world")];
+            if self.config.try_local_frame {
+                let (local_from, local_to) = math_solver::to_local(origin, target_position);
+                frames.push((local_from, local_to, "local"));
+            }
+            for (from, to, frame) in frames {
+                let candidates = math_solver::candidates(from, to, &self.config.solver);
+                if let Some(decision) = self
+                    .validate(api, candidates, &label, frame, &mut previews)
+                    .await?
+                {
+                    return Ok(decision);
                 }
             }
         }
 
+        // 2. Blind fan: covers the case where the target list could not be
+        //    parsed, and any shot the server confirms is a free hit.
+        let fan = blind_candidates(origin);
+        if let Some(decision) = self
+            .validate(api, fan, "вслепую", "fan", &mut previews)
+            .await?
+        {
+            return Ok(decision);
+        }
+
+        // 3. Reposition instead of standing still.
+        let destination = plan_move(state, target_position, self.config.min_clearance)
+            .unwrap_or_else(|| fallback_spot(state, origin));
         tracing::warn!(
             previews,
-            target = %target_label,
-            "ни одна формула не прошла проверку — маневрирую"
+            destination = %destination,
+            "ни одна формула не подтвердилась — смещаюсь"
         );
-        let destination = plan_move(state, target_position, self.config.min_clearance)
-            .unwrap_or_else(|| origin.translated(1.0, 0.0));
-        Ok(Some(Decision::Move {
+        Ok(Decision::Move {
             to: destination,
-            reason: format!("все формулы заблокированы ({previews} проверок)"),
-        }))
+            reason: format!("нет подтверждённого выстрела ({previews} проверок)"),
+        })
     }
+
+    /// Previews `candidates` in order and returns the first confirmed shot.
+    async fn validate(
+        &self,
+        api: &mut ArenaApi,
+        candidates: Vec<math_solver::ShotCandidate>,
+        target: &str,
+        frame: &str,
+        previews: &mut usize,
+    ) -> Result<Option<Decision>> {
+        for candidate in candidates {
+            if *previews >= self.config.max_previews {
+                break;
+            }
+            *previews += 1;
+            let expression = candidate.expression();
+            let outcome = api.preview(&expression).await?;
+            tracing::debug!(
+                frame,
+                kind = candidate.kind().as_str(),
+                apex = candidate.apex,
+                formula = %expression,
+                hit = outcome.hit,
+                blocked = outcome.blocked,
+                "проверка формулы"
+            );
+            if outcome.is_usable() {
+                tracing::info!(
+                    formula = %expression,
+                    frame,
+                    previews = *previews,
+                    target,
+                    "формула подтверждена, стреляю"
+                );
+                return Ok(Some(Decision::Shoot {
+                    formula: expression,
+                    target: target.to_string(),
+                    previews: *previews,
+                }));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// A fan of straight shots in every direction, used when aiming is impossible.
+///
+/// The formulas are sent through `arena_preview_formula` before submission, so a
+/// wasteful shot is never taken — the server itself confirms the hit.
+pub fn blind_candidates(origin: Point) -> Vec<math_solver::ShotCandidate> {
+    let mut out = Vec::with_capacity(BLIND_DIRECTIONS);
+    for step in 0..BLIND_DIRECTIONS {
+        let angle = std::f64::consts::TAU * step as f64 / BLIND_DIRECTIONS as f64;
+        let (sin, cos) = angle.sin_cos();
+        let formula = if cos.abs() < 0.25 {
+            math_solver::Formula::Vertical { x: origin.x }
+        } else {
+            let k = (sin / cos * 1000.0).round() / 1000.0;
+            math_solver::Formula::Linear {
+                k,
+                b: ((origin.y - k * origin.x) * 1000.0).round() / 1000.0,
+            }
+        };
+        out.push(math_solver::ShotCandidate {
+            formula,
+            apex: 0.0,
+            exact: false,
+        });
+    }
+    out
+}
+
+/// A short sidestep that stays inside the arena.
+fn fallback_spot(state: &ArenaState, origin: Point) -> Point {
+    let steps = [
+        (SIDESTEP, 0.0),
+        (-SIDESTEP, 0.0),
+        (0.0, SIDESTEP),
+        (0.0, -SIDESTEP),
+    ];
+    for (dx, dy) in steps {
+        let candidate = origin.translated(dx, dy).rounded(2);
+        if state.contains(candidate) {
+            return candidate;
+        }
+    }
+    origin.rounded(2)
 }
 
 /// Chooses a free spot with more clearance than the current position.
@@ -280,6 +375,36 @@ mod tests {
         assert_eq!(strategy.config.max_previews, 4);
         assert_eq!(strategy.config.solver.max_candidates, 4);
         assert!(strategy.config.try_local_frame);
+    }
+
+    #[test]
+    fn blind_fan_covers_every_direction() {
+        let fan = blind_candidates(Point::new(2.0, 3.0));
+        assert_eq!(fan.len(), BLIND_DIRECTIONS);
+        for candidate in &fan {
+            if let math_solver::Formula::Linear { k, b } = candidate.formula {
+                assert!((k * 2.0 + b - 3.0).abs() < 1e-6, "{k} {b}");
+            }
+            let expression = candidate.expression();
+            assert!(
+                expression.starts_with("y =") || expression.starts_with("x ="),
+                "{expression}"
+            );
+        }
+        assert!(fan
+            .iter()
+            .any(|candidate| candidate.kind() == math_solver::ShotKind::Vertical));
+    }
+
+    #[test]
+    fn fallback_spot_stays_inside_the_arena() {
+        let state = ArenaState::parse(&json!({
+            "player": {"x": 0, "y": 0, "hp": 100},
+            "map": {"width": 10, "height": 10}
+        }));
+        let spot = fallback_spot(&state, Point::new(0.0, 0.0));
+        assert!(state.contains(spot));
+        assert_ne!(spot, Point::new(0.0, 0.0));
     }
 
     #[test]
