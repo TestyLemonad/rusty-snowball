@@ -1,0 +1,30 @@
+[package]
+name = "rusty-snowball"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Autonomous MCP bot for the Snow Geek-Battle AI Arena"
+license = "MIT"
+readme = "README.md"
+
+[dependencies]
+anyhow = "1.0"
+bytes = "1.0"
+dotenvy = "0.15"
+http-body-util = "0.1"
+hyper = { version = "1.0", features = ["client", "http1"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12", "webpki-tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+serde_json = "1.0"
+tokio = { version = "1.0", features = ["macros", "net", "rt-multi-thread", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
+
+[dev-dependencies]
+hyper = { version = "1.0", features = ["http1", "server"] }
+tokio = { version = "1.0", features = ["macros", "net", "rt-multi-thread", "test-util"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
