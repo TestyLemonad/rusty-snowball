@@ -18,7 +18,7 @@ use crate::retry::{BoxOp, RetryPolicy};
 pub enum Step {
     /// An action was submitted to the server.
     Played,
-    /// Nothing to do yet (waiting for the opponent, no target, dry run).
+    /// Nothing was submitted (waiting in the lobby, dry run, reconnect).
     Idle,
 }
 
@@ -155,9 +155,9 @@ impl Bot {
             return Ok(Step::Idle);
         }
 
-        let Some(decision) = self.strategy.decide(&mut self.api, &state).await? else {
-            return Ok(Step::Idle);
-        };
+        // The planner never returns "nothing to do": standing still while the
+        // opponent shoots is the worst possible answer to a sparse payload.
+        let decision = self.strategy.decide(&mut self.api, &state).await?;
 
         if self.config.dry_run {
             tracing::info!(decision = %describe(&decision), "DRY_RUN: действие не отправлено");
@@ -220,6 +220,19 @@ fn log_state(state: &ArenaState) {
         obstacles = state.obstacles.len(),
         "состояние арены"
     );
+    if state.is_spectator() {
+        tracing::warn!(
+            diagnostics = %state.diagnostics(),
+            payload = %trim(&state.raw, 800),
+            "не удалось разобрать собственного игрока в arena_state"
+        );
+    } else if state.targets().count() == 0 {
+        tracing::warn!(
+            diagnostics = %state.diagnostics(),
+            payload = %trim(&state.raw, 800),
+            "в arena_state не найдено ни одной цели"
+        );
+    }
     if tracing::enabled!(tracing::Level::DEBUG) {
         for entity in state.targets() {
             tracing::debug!(
